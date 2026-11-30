@@ -23,3 +23,8 @@ body {
   background-color: #160a8b;
   mix-blend-mode: multiply;
 }
+
+@keyframes wl-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}

@@ -13,7 +13,16 @@ import {
   trackPositionFromIndex,
 } from "./constructionTimeline";
 
+// Timelapse / slideshow tuning (ms). Faster timelapse = lower PLAY_INTERVAL_MS.
+const PLAY_INTERVAL_MS = 600;
+const PLAY_FADE_MS = 420;
+const MANUAL_FADE_MS = 500;
+const DRAG_FADE_MS = 140;
+
 type ScreenState = "intro" | "progress";
+type PadMode = "prev" | "play" | "pause" | "next";
+const PAD_ORDER: PadMode[] = ["prev", "play", "pause", "next"];
+const PAD_BTN_W = 56;
 
 // ============================================================================
 // 1. PERSISTENT IMAGE PRELOAD & DECODE CACHE
@@ -260,7 +269,28 @@ export default function App() {
   const activeEntry = CONSTRUCTION_ENTRIES[activeIndex] ?? CONSTRUCTION_ENTRIES[0];
   const selectedYear: 2025 | 2026 = activeEntry.year;
 
+  // Last control-pad action (drives the sliding white pill, like the year toggle)
+  const [padMode, setPadMode] = useState<PadMode>("pause");
+  const padPill: PadMode = isPlaying ? "play" : padMode === "play" ? "pause" : padMode;
+
+  // Slideshow stack: incoming frame fades in on top, outgoing stays opaque
+  // underneath until covered, so there is never a dip to the background.
+  const [leaving, setLeaving] = useState<number[]>([]);
+  const [zMap, setZMap] = useState<number[]>([]);
+  const zCounterRef = useRef<number>(0);
+  const prevActiveRef = useRef<number>(0);
+  const leaveTimersRef = useRef<Map<number, number>>(new Map());
+  const fadeMs = prefersReducedMotion
+    ? 0
+    : isDragging
+      ? DRAG_FADE_MS
+      : isPlaying
+        ? PLAY_FADE_MS
+        : MANUAL_FADE_MS;
+
   // Refs for direct GSAP manipulation & zero-rerender pointer scrubbing
+  const padPillRef = useRef<HTMLDivElement | null>(null);
+  const padInitRef = useRef<boolean>(false);
   const ctaButtonRef = useRef<HTMLButtonElement | null>(null);
   const buildingSvgRef = useRef<SVGSVGElement | null>(null);
   const hasPlayedBuildingIntroRef = useRef<boolean>(false);
@@ -560,10 +590,10 @@ export default function App() {
 
     gsap.to(playheadEl, {
       x: targetX,
-      duration: 0.22,
+      duration: isPlaying ? 0.3 : 0.22,
       ease: "power2.out",
     });
-  }, [activeIndex, currentScreen, trackWidth, tickPositions, prefersReducedMotion]);
+  }, [activeIndex, currentScreen, trackWidth, tickPositions, prefersReducedMotion, isPlaying]);
 
   useEffect(() => {
     return () => {
@@ -704,7 +734,7 @@ export default function App() {
 
     const timer = window.setInterval(() => {
       setActiveIndex((prev) => (prev + 1) % CONSTRUCTION_ENTRIES.length);
-    }, 2400);
+    }, PLAY_INTERVAL_MS);
 
     return () => window.clearInterval(timer);
   }, [isPlaying, currentScreen]);
@@ -721,6 +751,7 @@ export default function App() {
 
   const handleStepFrame = useCallback((delta: number) => {
     setIsPlaying(false);
+    setPadMode(delta < 0 ? "prev" : "next");
     setActiveIndex(
       (prev) =>
         (prev + delta + CONSTRUCTION_ENTRIES.length) %
@@ -750,6 +781,7 @@ export default function App() {
         if (tag !== "BUTTON" && tag !== "INPUT") {
           e.preventDefault();
           setIsPlaying((p) => !p);
+          setPadMode((m) => (m === "play" ? "pause" : "play"));
         }
       }
     };
@@ -782,6 +814,53 @@ export default function App() {
     [handleStepFrame]
   );
 
+  useLayoutEffect(() => {
+    const prev = prevActiveRef.current;
+    const z = ++zCounterRef.current;
+    setZMap((m) => {
+      const n = [...m];
+      n[activeIndex] = z;
+      return n;
+    });
+    prevActiveRef.current = activeIndex;
+    if (prev === activeIndex) return;
+
+    const timers = leaveTimersRef.current;
+    const stale = timers.get(activeIndex);
+    if (stale !== undefined) {
+      window.clearTimeout(stale);
+      timers.delete(activeIndex);
+    }
+    const old = timers.get(prev);
+    if (old !== undefined) window.clearTimeout(old);
+    timers.set(
+      prev,
+      window.setTimeout(() => {
+        timers.delete(prev);
+        setLeaving((l) => l.filter((i) => i !== prev));
+      }, fadeMs + 80)
+    );
+    setLeaving((l) => [...l.filter((i) => i !== activeIndex && i !== prev), prev]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeIndex]);
+
+  useEffect(() => {
+    const timers = leaveTimersRef.current;
+    return () => timers.forEach((id) => window.clearTimeout(id));
+  }, []);
+
+  useEffect(() => {
+    if (currentScreen !== "progress" || !padPillRef.current) return;
+    const x = PAD_ORDER.indexOf(padPill) * PAD_BTN_W;
+    if (!padInitRef.current || prefersReducedMotion) {
+      padInitRef.current = true;
+      gsap.set(padPillRef.current, { x });
+      return;
+    }
+    gsap.killTweensOf(padPillRef.current);
+    gsap.to(padPillRef.current, { x, duration: 0.28, ease: "power3.out" });
+  }, [padPill, currentScreen, prefersReducedMotion]);
+
   // ==========================================================================
   // 9. RENDER
   // ==========================================================================
@@ -791,6 +870,43 @@ export default function App() {
       className="relative w-full h-screen overflow-hidden bg-[#030238] text-white select-none"
       style={{ fontFamily: "'Jost', system-ui, -apple-system, sans-serif" }}
     >
+      {/* ONE fixed logo slot for both screens: white on intro, blue on progress */}
+      <div
+        aria-label="Welspun"
+        role="img"
+        className="pointer-events-none absolute z-30"
+        style={
+          isDesktopStage
+            ? {
+                left: `${86 * stageScale}px`,
+                top: `${40 * stageScale}px`,
+                width: `${381 * stageScale}px`,
+                height: `${213.64 * stageScale}px`,
+              }
+            : {
+                left: viewport.w >= 640 ? "40px" : "24px",
+                top: viewport.w >= 640 ? "24px" : "16px",
+                width: viewport.w > viewport.h ? "165px" : "190px",
+                aspectRatio: "381 / 214",
+              }
+        }
+      >
+        <img
+          src="/images/mask-group.svg"
+          alt=""
+          draggable={false}
+          className="absolute inset-0 w-full h-full block select-none transition-opacity duration-500"
+          style={{ opacity: currentScreen === "intro" ? 1 : 0 }}
+        />
+        <img
+          src="/images/welspun-logo-blue.png"
+          alt=""
+          draggable={false}
+          className="absolute inset-0 w-full h-full block select-none transition-opacity duration-500"
+          style={{ opacity: currentScreen === "progress" ? 1 : 0 }}
+        />
+      </div>
+
       {/* =====================================================================
           SCREEN 1: HOME SCREEN / LANDING OVERVIEW (FIGMA LAYER STACK)
          ===================================================================== */}
@@ -842,26 +958,6 @@ export default function App() {
                 <ArchitecturalBuildingSVG
                   svgRef={buildingSvgRef}
                   className="w-full h-full"
-                />
-              </div>
-
-              {/* Mask group (white Welspun logo): 381x213.64 at (86, 40) */}
-              <div
-                className="absolute"
-                style={{
-                  width: "381px",
-                  height: "213.64px",
-                  left: `${86 * stageScale}px`,
-                  top: `${40 * stageScale}px`,
-                  transform: `scale(${stageScale})`,
-                  transformOrigin: "top left",
-                }}
-              >
-                <img
-                  src="/images/mask-group.svg"
-                  alt="Welspun"
-                  className="w-full h-full block select-none pointer-events-none"
-                  draggable={false}
                 />
               </div>
 
@@ -955,17 +1051,13 @@ export default function App() {
                 />
               </div>
 
-              {/* Mask group logo */}
-              <header className="relative z-10 shrink-0">
-                <img
-                  src="/images/mask-group.svg"
-                  alt="Welspun"
-                  className={`block select-none pointer-events-none aspect-[381/214] ${
-                    viewport.w > viewport.h ? "w-[165px]" : "w-[190px]"
-                  }`}
-                  draggable={false}
-                />
-              </header>
+              {/* Spacer reserving the fixed logo's slot */}
+              <header
+                aria-hidden="true"
+                className={`relative z-10 shrink-0 aspect-[381/214] ${
+                  viewport.w > viewport.h ? "w-[165px]" : "w-[190px]"
+                }`}
+              />
 
               {/* Main Content */}
               <div
@@ -1044,11 +1136,13 @@ export default function App() {
           onTouchStart={handleViewportTouchStart}
           onTouchEnd={handleViewportTouchEnd}
           className="relative w-full h-full overflow-hidden bg-[#0E1528]"
+          style={{ animation: "wl-fade-in 600ms ease-out both" }}
         >
-          {/* FULL-BLEED PRE-DECODED FRAME STACK (INSTANT DIRECT SEEKING) */}
+          {/* FULL-BLEED CROSSFADE STACK (webp): new frame fades in over the old one */}
           <div className="absolute inset-0 overflow-hidden">
             {CONSTRUCTION_ENTRIES.map((entry, idx) => {
               const isActive = idx === activeIndex;
+              const isLeaving = !isActive && leaving.includes(idx);
               return (
                 <img
                   key={entry.id}
@@ -1057,12 +1151,11 @@ export default function App() {
                   decoding="async"
                   draggable={false}
                   style={{
-                    opacity: isActive ? 1 : 0,
-                    zIndex: isActive ? 1 : 0,
-                    transition:
-                      isPlaying && !isDragging && !prefersReducedMotion
-                        ? "opacity 220ms ease-out"
-                        : "none",
+                    opacity: isActive || isLeaving ? 1 : 0,
+                    zIndex: isActive || isLeaving ? (zMap[idx] ?? 1) : 0,
+                    transition: isActive || isLeaving
+                      ? `opacity ${fadeMs}ms cubic-bezier(0.4, 0, 0.2, 1)`
+                      : "none",
                   }}
                   className="pointer-events-none absolute inset-0 w-full h-full object-cover"
                 />
@@ -1073,30 +1166,12 @@ export default function App() {
           {/* Bottom Scrim for Flat Playback Icons & June-to-June Ruler Legibility */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-44 sm:h-52"
+            className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-52 sm:h-60"
             style={{
               background:
                 "linear-gradient(0deg, rgba(6, 9, 26, 0.88) 0%, rgba(6, 9, 26, 0.5) 55%, transparent 100%)",
             }}
           />
-
-          {/* Official Blue Welspun Logo (#160A8B): 321x180 at (47, 24) on 1920x1080 */}
-          <div
-            className="pointer-events-none absolute z-20"
-            style={{
-              left: "clamp(12px, 2.45vw, 47px)",
-              top: "clamp(8px, 2.22vh, 24px)",
-              width: "clamp(132px, 16.72vw, 321px)",
-              aspectRatio: "321 / 180",
-            }}
-          >
-            <img
-              src="/images/welspun-logo-blue.png"
-              alt="Welspun"
-              className="w-full h-full object-cover block select-none"
-              draggable={false}
-            />
-          </div>
 
           {/* Top-Right Year Toggle Pill (2025 | 2026) */}
           <div
@@ -1151,40 +1226,6 @@ export default function App() {
             data-timeline-ui="true"
             className="absolute inset-x-0 bottom-0 z-20 px-4 sm:px-8 lg:px-14 pb-4 sm:pb-7 flex flex-col gap-2.5 sm:gap-3.5"
           >
-            {/* Flat Playback Icons Centered Directly Above Timeline Slider */}
-            <div className="flex items-center justify-center gap-7 sm:gap-9">
-              <button
-                type="button"
-                onClick={() => handleStepFrame(-1)}
-                aria-label="Previous construction month"
-                className="inline-flex items-center justify-center w-10 h-10 bg-transparent border-0 p-0 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded cursor-pointer drop-shadow-[0_2px_6px_rgba(0,0,0,0.55)]"
-              >
-                <RewindIcon className="w-5 h-5 sm:w-6 sm:h-6" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setIsPlaying((prev) => !prev)}
-                aria-label={isPlaying ? "Pause timelapse" : "Play timelapse"}
-                className="inline-flex items-center justify-center w-11 h-11 bg-transparent border-0 p-0 text-white hover:scale-110 active:scale-95 transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded cursor-pointer drop-shadow-[0_2px_6px_rgba(0,0,0,0.55)]"
-              >
-                {isPlaying ? (
-                  <PauseIcon className="w-5 h-5 sm:w-6 sm:h-6" />
-                ) : (
-                  <PlayIcon className="w-5 h-5 sm:w-6 sm:h-6" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleStepFrame(1)}
-                aria-label="Next construction month"
-                className="inline-flex items-center justify-center w-10 h-10 bg-transparent border-0 p-0 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded cursor-pointer drop-shadow-[0_2px_6px_rgba(0,0,0,0.55)]"
-              >
-                <ForwardIcon className="w-5 h-5 sm:w-6 sm:h-6" />
-              </button>
-            </div>
-
             {/* JUNE-TO-JUNE HORIZONTAL TIMELINE SCRUBBER RULER */}
             <div className="relative pt-4 pb-1 px-3 sm:px-6">
               <div
@@ -1200,8 +1241,8 @@ export default function App() {
                   aria-hidden="true"
                   className="pointer-events-none absolute inset-x-0 bottom-7 flex items-end justify-between"
                 >
-                  {Array.from({ length: 61 }).map((_, idx) => {
-                    const isMajorPosition = idx % 5 === 0;
+                  {Array.from({ length: (CONSTRUCTION_ENTRIES.length - 1) * 4 + 1 }).map((_, idx) => {
+                    const isMajorPosition = idx % 4 === 0;
                     return (
                       <span
                         key={`subtick-${idx}`}
@@ -1229,7 +1270,7 @@ export default function App() {
                   <span className="w-[1px] h-5 bg-indigo-300/45" />
                 </div>
 
-                {/* 13 Clickable Major Month Ticks & Labels */}
+                {/* Clickable Major Month Ticks & Labels */}
                 {CONSTRUCTION_ENTRIES.map((entry, idx) => {
                   const pct = (idx / (CONSTRUCTION_ENTRIES.length - 1)) * 100;
                   const isActive = idx === activeIndex;
@@ -1288,6 +1329,43 @@ export default function App() {
                   </svg>
                   <span className="block w-[2.5px] h-7 rounded-full bg-white shadow-[0_0_12px_rgba(255,255,255,0.85)]" />
                 </div>
+              </div>
+            </div>
+
+            {/* Control pad: same dark pill as the 2025 | 2026 toggle; white pill slides to the pressed button */}
+            <div className="flex justify-center">
+              <div
+                role="group"
+                aria-label="Timelapse controls"
+                className="relative inline-flex items-center p-1 rounded-full bg-[#242D4A]/85 border border-white/25 backdrop-blur-md shadow-lg"
+              >
+                <div
+                  ref={padPillRef}
+                  className="absolute left-1 top-1 h-[36px] rounded-full bg-white shadow-md pointer-events-none"
+                  style={{ width: `${PAD_BTN_W}px` }}
+                />
+                {(
+                  [
+                    ["prev", "Previous construction month", RewindIcon, () => handleStepFrame(-1)],
+                    ["play", "Play timelapse", PlayIcon, () => { setPadMode("play"); setIsPlaying(true); }],
+                    ["pause", "Pause timelapse", PauseIcon, () => { setPadMode("pause"); setIsPlaying(false); }],
+                    ["next", "Next construction month", ForwardIcon, () => handleStepFrame(1)],
+                  ] as [PadMode, string, typeof PlayIcon, () => void][]
+                ).map(([mode, label, Icon, onClick]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={onClick}
+                    aria-label={label}
+                    aria-pressed={padPill === mode}
+                    style={{ width: `${PAD_BTN_W}px` }}
+                    className={`relative z-10 inline-flex items-center justify-center h-[36px] rounded-full transition-colors duration-200 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 ${
+                      padPill === mode ? "text-[#160A8B]" : "text-white/90 hover:text-white"
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                  </button>
+                ))}
               </div>
             </div>
           </div>
