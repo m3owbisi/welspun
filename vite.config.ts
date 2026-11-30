@@ -8,4 +8,7 @@ export default defineConfig({
     apply: 'serve',
   },
   plugins: [react()],
+  build: {
+    sourcemap: false,
+  },
 })

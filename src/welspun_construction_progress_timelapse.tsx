@@ -12,6 +12,11 @@ import {
   indexFromTrackPosition,
   trackPositionFromIndex,
 } from "./constructionTimeline";
+import {
+  requestAppFullscreen,
+  shouldShowRotatePrompt,
+} from "./pwaHelpers";
+import { useProject } from "./hooks/useProject";
 
 // Timelapse / slideshow tuning (ms). Faster timelapse = lower PLAY_INTERVAL_MS.
 const PLAY_INTERVAL_MS = 600;
@@ -20,9 +25,6 @@ const MANUAL_FADE_MS = 500;
 const DRAG_FADE_MS = 140;
 
 type ScreenState = "intro" | "progress";
-type PadMode = "prev" | "play" | "pause" | "next";
-const PAD_ORDER: PadMode[] = ["prev", "play", "pause", "next"];
-const PAD_BTN_W = 56;
 
 // ============================================================================
 // 1. PERSISTENT IMAGE PRELOAD & DECODE CACHE
@@ -249,6 +251,7 @@ function ArchitecturalBuildingSVG({
 // ============================================================================
 
 export default function App() {
+  const project = useProject();
   const [currentScreen, setCurrentScreen] = useState<ScreenState>("intro");
   const [activeIndex, setActiveIndex] = useState<number>(0); // 0 = JUNE 2025
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -269,10 +272,6 @@ export default function App() {
   const activeEntry = CONSTRUCTION_ENTRIES[activeIndex] ?? CONSTRUCTION_ENTRIES[0];
   const selectedYear: 2025 | 2026 = activeEntry.year;
 
-  // Last control-pad action (drives the sliding white pill, like the year toggle)
-  const [padMode, setPadMode] = useState<PadMode>("pause");
-  const padPill: PadMode = isPlaying ? "play" : padMode === "play" ? "pause" : padMode;
-
   // Slideshow stack: incoming frame fades in on top, outgoing stays opaque
   // underneath until covered, so there is never a dip to the background.
   const [leaving, setLeaving] = useState<number[]>([]);
@@ -289,8 +288,6 @@ export default function App() {
         : MANUAL_FADE_MS;
 
   // Refs for direct GSAP manipulation & zero-rerender pointer scrubbing
-  const padPillRef = useRef<HTMLDivElement | null>(null);
-  const padInitRef = useRef<boolean>(false);
   const ctaButtonRef = useRef<HTMLButtonElement | null>(null);
   const buildingSvgRef = useRef<SVGSVGElement | null>(null);
   const hasPlayedBuildingIntroRef = useRef<boolean>(false);
@@ -507,6 +504,7 @@ export default function App() {
   }, []);
 
   const handleEnterProgress = useCallback(() => {
+    requestAppFullscreen();
     const first2025Idx = CONSTRUCTION_ENTRIES.findIndex((e) => e.year === 2025);
     setActiveIndex(first2025Idx >= 0 ? first2025Idx : 0);
     setIsPlaying(false);
@@ -751,7 +749,6 @@ export default function App() {
 
   const handleStepFrame = useCallback((delta: number) => {
     setIsPlaying(false);
-    setPadMode(delta < 0 ? "prev" : "next");
     setActiveIndex(
       (prev) =>
         (prev + delta + CONSTRUCTION_ENTRIES.length) %
@@ -781,7 +778,6 @@ export default function App() {
         if (tag !== "BUTTON" && tag !== "INPUT") {
           e.preventDefault();
           setIsPlaying((p) => !p);
-          setPadMode((m) => (m === "play" ? "pause" : "play"));
         }
       }
     };
@@ -849,27 +845,30 @@ export default function App() {
     return () => timers.forEach((id) => window.clearTimeout(id));
   }, []);
 
-  useEffect(() => {
-    if (currentScreen !== "progress" || !padPillRef.current) return;
-    const x = PAD_ORDER.indexOf(padPill) * PAD_BTN_W;
-    if (!padInitRef.current || prefersReducedMotion) {
-      padInitRef.current = true;
-      gsap.set(padPillRef.current, { x });
-      return;
-    }
-    gsap.killTweensOf(padPillRef.current);
-    gsap.to(padPillRef.current, { x, duration: 0.28, ease: "power3.out" });
-  }, [padPill, currentScreen, prefersReducedMotion]);
-
   // ==========================================================================
   // 9. RENDER
   // ==========================================================================
 
   return (
     <div
-      className="relative w-full h-screen overflow-hidden bg-[#030238] text-white select-none"
+      className="relative w-full h-[100dvh] overflow-hidden bg-[#030238] text-white select-none"
       style={{ fontFamily: "'Jost', system-ui, -apple-system, sans-serif" }}
     >
+      {shouldShowRotatePrompt(viewport.w, viewport.h) && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Rotate device to landscape"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-[#030238]/95 px-6 text-center backdrop-blur-md"
+        >
+          <p className="text-lg font-medium text-white">
+            Please rotate your device to landscape
+          </p>
+          <p className="text-sm text-white/75">
+            This experience is designed for landscape viewing.
+          </p>
+        </div>
+      )}
       {/* ONE fixed logo slot for both screens: white on intro, blue on progress */}
       <div
         aria-label="Welspun"
@@ -879,13 +878,13 @@ export default function App() {
           isDesktopStage
             ? {
                 left: `${86 * stageScale}px`,
-                top: `${40 * stageScale}px`,
+                top: `${8 * stageScale}px`,
                 width: `${381 * stageScale}px`,
                 height: `${213.64 * stageScale}px`,
               }
             : {
                 left: viewport.w >= 640 ? "40px" : "24px",
-                top: viewport.w >= 640 ? "24px" : "16px",
+                top: viewport.w >= 640 ? "8px" : "4px",
                 width: viewport.w > viewport.h ? "165px" : "190px",
                 aspectRatio: "381 / 214",
               }
@@ -1138,8 +1137,8 @@ export default function App() {
           className="relative w-full h-full overflow-hidden bg-[#0E1528]"
           style={{ animation: "wl-fade-in 600ms ease-out both" }}
         >
-          {/* FULL-BLEED CROSSFADE STACK (webp): new frame fades in over the old one */}
-          <div className="absolute inset-0 overflow-hidden">
+          {/* FULL-BLEED CROSSFADE STACK (webp): isolated at z-0 so zMap never covers UI overlays */}
+          <div className="absolute inset-0 z-0 isolate overflow-hidden">
             {CONSTRUCTION_ENTRIES.map((entry, idx) => {
               const isActive = idx === activeIndex;
               const isLeaving = !isActive && leaving.includes(idx);
@@ -1178,7 +1177,7 @@ export default function App() {
             className="absolute z-20"
             style={{
               right: "clamp(14px, 2.45vw, 47px)",
-              top: "clamp(20px, 3.9vh, 42px)",
+              top: "clamp(28px, 5.2vh, 56px)",
             }}
           >
             <div
@@ -1332,45 +1331,87 @@ export default function App() {
               </div>
             </div>
 
-            {/* Control pad: same dark pill as the 2025 | 2026 toggle; white pill slides to the pressed button */}
-            <div className="flex justify-center">
-              <div
-                role="group"
-                aria-label="Timelapse controls"
-                className="relative inline-flex items-center p-1 rounded-full bg-[#242D4A]/85 border border-white/25 backdrop-blur-md shadow-lg"
+            {/* Flat playback icons (Prev | Play/Pause | Next) */}
+            <div
+              role="group"
+              aria-label="Timelapse controls"
+              className="flex items-center justify-center gap-7 sm:gap-9"
+            >
+              <button
+                type="button"
+                onClick={() => handleStepFrame(-1)}
+                aria-label="Previous construction month"
+                className="inline-flex items-center justify-center w-10 h-10 bg-transparent border-0 p-0 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded cursor-pointer drop-shadow-[0_2px_6px_rgba(0,0,0,0.55)]"
               >
-                <div
-                  ref={padPillRef}
-                  className="absolute left-1 top-1 h-[36px] rounded-full bg-white shadow-md pointer-events-none"
-                  style={{ width: `${PAD_BTN_W}px` }}
-                />
-                {(
-                  [
-                    ["prev", "Previous construction month", RewindIcon, () => handleStepFrame(-1)],
-                    ["play", "Play timelapse", PlayIcon, () => { setPadMode("play"); setIsPlaying(true); }],
-                    ["pause", "Pause timelapse", PauseIcon, () => { setPadMode("pause"); setIsPlaying(false); }],
-                    ["next", "Next construction month", ForwardIcon, () => handleStepFrame(1)],
-                  ] as [PadMode, string, typeof PlayIcon, () => void][]
-                ).map(([mode, label, Icon, onClick]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={onClick}
-                    aria-label={label}
-                    aria-pressed={padPill === mode}
-                    style={{ width: `${PAD_BTN_W}px` }}
-                    className={`relative z-10 inline-flex items-center justify-center h-[36px] rounded-full transition-colors duration-200 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 ${
-                      padPill === mode ? "text-[#160A8B]" : "text-white/90 hover:text-white"
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                  </button>
-                ))}
-              </div>
+                <RewindIcon className="w-5 h-5 sm:w-6 sm:h-6" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsPlaying((prev) => !prev)}
+                aria-label={isPlaying ? "Pause timelapse" : "Play timelapse"}
+                aria-pressed={isPlaying}
+                className="inline-flex items-center justify-center w-10 h-10 bg-transparent border-0 p-0 text-white hover:scale-110 active:scale-95 transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded cursor-pointer drop-shadow-[0_2px_6px_rgba(0,0,0,0.55)]"
+              >
+                {isPlaying ? (
+                  <PauseIcon className="w-5 h-5 sm:w-6 sm:h-6" />
+                ) : (
+                  <PlayIcon className="w-5 h-5 sm:w-6 sm:h-6" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleStepFrame(1)}
+                aria-label="Next construction month"
+                className="inline-flex items-center justify-center w-10 h-10 bg-transparent border-0 p-0 text-white/90 hover:text-white hover:scale-110 active:scale-95 transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded cursor-pointer drop-shadow-[0_2px_6px_rgba(0,0,0,0.55)]"
+              >
+                <ForwardIcon className="w-5 h-5 sm:w-6 sm:h-6" />
+              </button>
             </div>
           </div>
         </section>
       )}
+
+      <a
+        className="TKniNa_credit TKniNa_right"
+        href={project.brand.creditUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="Visit The VR Company website (opens in a new tab)"
+        title="Visit The VR Company"
+      >
+        <span className="tvrc" role="img" aria-label="Produced by The VR Company">
+          <svg className="tvrc__mark" viewBox="543 247 271 143" aria-hidden="true" focusable="false">
+            <defs>
+              <clipPath id="clip-0">
+                <path clipRule="nonzero" d="M 568 247 L 789 247 L 789 390 L 568 390 Z M 568 247 " />
+              </clipPath>
+              <clipPath id="clip-1">
+                <path clipRule="nonzero" d="M 614.628906 250.054688 C 587.617188 253.03125 568.015625 272.925781 568.015625 297.351562 L 568.015625 338.617188 C 568.015625 362.707031 586.585938 381.675781 614.238281 385.863281 C 616.3125 386.253906 634.605469 389.449219 678.71875 389.449219 C 724.996094 389.449219 741.003906 386.179688 742.667969 385.808594 C 771.441406 379.878906 788.617188 362.238281 788.617188 338.617188 L 788.617188 297.351562 C 788.617188 272.53125 768.972656 252.636719 741.863281 250.039062 C 741.578125 250.015625 712.90625 247.5 678.316406 247.5 C 635.15625 247.5 615.34375 249.960938 614.628906 250.054688 M 616.644531 372.898438 L 616.328125 372.84375 C 600.121094 370.421875 581.199219 360.007812 581.199219 338.617188 L 581.199219 297.351562 C 581.199219 279.484375 595.542969 265.425781 616.183594 263.148438 C 616.378906 263.121094 636.144531 260.683594 678.316406 260.683594 C 712.292969 260.683594 740.417969 263.148438 740.652344 263.167969 C 761.128906 265.128906 775.433594 279.1875 775.433594 297.351562 L 775.433594 338.617188 C 775.433594 362.109375 753.203125 370.183594 739.953125 372.90625 L 739.792969 372.941406 C 739.644531 372.976562 724.632812 376.261719 678.71875 376.261719 C 634.359375 376.261719 616.800781 372.929688 616.644531 372.898438 " />
+              </clipPath>
+              <linearGradient id="linear-pattern-0" gradientUnits="userSpaceOnUse" x1="0.113975" y1="0" x2="1.03569" y2="0" gradientTransform="matrix(107.526276, -218.786102, 218.786102, 107.526276, 616.316162, 444.145599)">
+                <stop offset="0" stopColor="#DF19FB" />
+                <stop offset="0.2383" stopColor="#A749F4" />
+                <stop offset="0.4805" stopColor="#6F7BED" />
+                <stop offset="0.7227" stopColor="#36ACE5" />
+                <stop offset="1" stopColor="#00DBDE" />
+              </linearGradient>
+            </defs>
+            <path fillRule="nonzero" fill="rgb(100%,100%,100%)" fillOpacity="1" d="M 802.363281 262.429688 L 804.707031 267.183594 L 801.78125 267.183594 L 799.589844 262.429688 Z M 795.800781 267.183594 L 795.800781 256.894531 L 800.832031 256.894531 C 801.480469 256.894531 802.078125 257.03125 802.625 257.300781 C 803.167969 257.570312 803.597656 257.957031 803.917969 258.464844 C 804.242188 258.96875 804.398438 259.585938 804.398438 260.308594 C 804.398438 261.035156 804.230469 261.652344 803.898438 262.164062 C 803.5625 262.675781 803.117188 263.0625 802.558594 263.328125 C 802.003906 263.59375 801.382812 263.726562 800.707031 263.726562 L 797.261719 263.726562 L 797.261719 261.789062 L 800.148438 261.789062 C 800.539062 261.789062 800.875 261.664062 801.160156 261.410156 C 801.441406 261.160156 801.585938 260.789062 801.585938 260.296875 C 801.585938 259.785156 801.441406 259.421875 801.160156 259.203125 C 800.875 258.984375 800.542969 258.875 800.164062 258.875 L 798.476562 258.875 L 798.476562 267.183594 Z M 799.828125 270.375 C 801.351562 270.375 802.734375 270.007812 803.972656 269.265625 C 805.214844 268.527344 806.203125 267.539062 806.9375 266.296875 C 807.671875 265.058594 808.039062 263.679688 808.039062 262.164062 C 808.039062 260.648438 807.667969 259.273438 806.929688 258.03125 C 806.191406 256.789062 805.203125 255.800781 803.960938 255.0625 C 802.71875 254.324219 801.34375 253.953125 799.828125 253.953125 C 798.324219 253.953125 796.949219 254.324219 795.707031 255.0625 C 794.46875 255.800781 793.476562 256.789062 792.738281 258.03125 C 792 259.273438 791.628906 260.648438 791.628906 262.164062 C 791.628906 263.679688 791.996094 265.058594 792.730469 266.296875 C 793.464844 267.539062 794.453125 268.527344 795.695312 269.265625 C 796.933594 270.007812 798.3125 270.375 799.828125 270.375 M 799.828125 273.316406 C 798.285156 273.316406 796.839844 273.027344 795.492188 272.453125 C 794.144531 271.878906 792.960938 271.078125 791.9375 270.054688 C 790.914062 269.03125 790.117188 267.847656 789.539062 266.5 C 788.964844 265.152344 788.675781 263.707031 788.675781 262.164062 C 788.675781 260.621094 788.964844 259.175781 789.539062 257.828125 C 790.117188 256.480469 790.914062 255.296875 791.9375 254.273438 C 792.960938 253.253906 794.144531 252.453125 795.492188 251.875 C 796.839844 251.300781 798.285156 251.011719 799.828125 251.011719 C 801.371094 251.011719 802.816406 251.300781 804.164062 251.875 C 805.511719 252.453125 806.695312 253.253906 807.71875 254.273438 C 808.742188 255.296875 809.539062 256.480469 810.117188 257.828125 C 810.691406 259.175781 810.980469 260.621094 810.980469 262.164062 C 810.980469 263.707031 810.691406 265.152344 810.117188 266.5 C 809.539062 267.847656 808.742188 269.03125 807.71875 270.054688 C 806.695312 271.078125 805.511719 271.878906 804.164062 272.453125 C 802.816406 273.027344 801.371094 273.316406 799.828125 273.316406 " />
+            <g clipPath="url(#clip-0)">
+              <g clipPath="url(#clip-1)">
+                <path fillRule="nonzero" fill="url(#linear-pattern-0)" d="M 511.824219 361.832031 L 745.699219 476.773438 L 844.808594 275.117188 L 610.933594 160.171875 Z M 511.824219 361.832031 " />
+              </g>
+            </g>
+            <path fillRule="nonzero" fill="rgb(100%,100%,100%)" fillOpacity="1" d="M 648.605469 343.144531 C 644.992188 343.144531 642.066406 340.214844 642.066406 336.605469 L 642.066406 300.34375 C 642.066406 296.730469 644.992188 293.804688 648.605469 293.804688 C 652.21875 293.804688 655.144531 296.730469 655.144531 300.34375 L 655.144531 336.605469 C 655.144531 340.214844 652.21875 343.144531 648.605469 343.144531 " />
+            <path fillRule="nonzero" fill="rgb(100%,100%,100%)" fillOpacity="1" d="M 708.027344 343.144531 C 704.414062 343.144531 701.488281 340.214844 701.488281 336.605469 L 701.488281 300.34375 C 701.488281 296.730469 704.414062 293.804688 708.027344 293.804688 C 711.640625 293.804688 714.566406 296.730469 714.566406 300.34375 L 714.566406 336.605469 C 714.566406 340.214844 711.640625 343.144531 708.027344 343.144531 " />
+            <path fillRule="nonzero" fill="rgb(100%,100%,100%)" fillOpacity="1" d="M 805.320312 335.644531 C 801.710938 335.644531 798.78125 332.714844 798.78125 329.105469 L 798.78125 307.84375 C 798.78125 304.230469 801.710938 301.304688 805.320312 301.304688 C 808.933594 301.304688 811.859375 304.230469 811.859375 307.84375 L 811.859375 329.105469 C 811.859375 332.714844 808.933594 335.644531 805.320312 335.644531 " />
+            <path fillRule="nonzero" fill="rgb(100%,100%,100%)" fillOpacity="1" d="M 550.410156 335.644531 C 546.800781 335.644531 543.871094 332.714844 543.871094 329.105469 L 543.871094 307.84375 C 543.871094 304.230469 546.800781 301.304688 550.410156 301.304688 C 554.023438 301.304688 556.949219 304.230469 556.949219 307.84375 L 556.949219 329.105469 C 556.949219 332.714844 554.023438 335.644531 550.410156 335.644531 " />
+          </svg>
+          <span className="tvrc__word" aria-hidden="true">{project.brand.creditName}</span>
+        </span>
+      </a>
     </div>
   );
 }
