@@ -9,7 +9,11 @@ import React, {
 import { gsap } from "gsap";
 import {
   CONSTRUCTION_ENTRIES,
-  indexFromTrackPosition,
+  FRAMES_PER_TRANSITION,
+  TRANSITION_SLUGS,
+  hyperlapseFrameSrc,
+  nearestMonthIndex,
+  progressFromTrackPosition,
   trackPositionFromIndex,
 } from "./constructionTimeline";
 import {
@@ -18,11 +22,11 @@ import {
 } from "./pwaHelpers";
 import { useProject } from "./hooks/useProject";
 
-// Timelapse / slideshow tuning (ms). Faster timelapse = lower PLAY_INTERVAL_MS.
-const PLAY_INTERVAL_MS = 600;
-const PLAY_FADE_MS = 420;
-const MANUAL_FADE_MS = 500;
-const DRAG_FADE_MS = 140;
+// Timelapse / hyperlapse tuning
+const PLAY_MONTHS_PER_SEC = 0.85; // ~1.18s per month (~20s full 18-month hyperlapse)
+const PLAY_FADE_MS = 220;
+const MANUAL_FADE_MS = 280;
+const DRAG_FADE_MS = 80;
 
 type ScreenState = "intro" | "progress";
 
@@ -58,6 +62,34 @@ function preloadAndDecodeImage(src: string): Promise<void> {
       img.addEventListener("error", () => resolve(), { once: true });
     }
   });
+}
+
+const preloadedTransitionSegments = new Set<number>();
+
+function preloadTransitionSegment(segIdx: number) {
+  if (
+    typeof window === "undefined" ||
+    segIdx < 0 ||
+    segIdx >= TRANSITION_SLUGS.length ||
+    preloadedTransitionSegments.has(segIdx)
+  ) {
+    return;
+  }
+  preloadedTransitionSegments.add(segIdx);
+  const slug = TRANSITION_SLUGS[segIdx];
+
+  // Prioritize evenly-spaced frames first so fast scrubbing has instant keyframes.
+  const order: number[] = [];
+  for (let stride = 12; stride >= 1; stride = Math.floor(stride / 2)) {
+    for (let f = 1; f <= FRAMES_PER_TRANSITION; f += stride) {
+      if (!order.includes(f)) order.push(f);
+    }
+  }
+  for (const frameNum of order) {
+    preloadAndDecodeImage(
+      `/videos/${slug}/frame_${String(frameNum).padStart(4, "0")}.webp`
+    );
+  }
 }
 
 // ============================================================================
@@ -299,6 +331,15 @@ export default function App() {
   useEffect(() => {
     activeIndexRef.current = activeIndex;
   }, [activeIndex]);
+  const timelinePosRef = useRef<number>(0);
+  const trackWidthRef = useRef<number>(0);
+  const hyperlapseImgRef = useRef<HTMLImageElement | null>(null);
+  const latestHyperlapseSrcRef = useRef<string>("");
+  const hyperlapseAnimRef = useRef<{
+    rafId: number;
+    target: number;
+    mode: "all" | "seek";
+  } | null>(null);
   const isDraggingRef = useRef<boolean>(false);
   const dragRafRef = useRef<number | null>(null);
   const dragStateRef = useRef<{
@@ -503,13 +544,163 @@ export default function App() {
     });
   }, []);
 
+  const stopHyperlapseAnim = useCallback(() => {
+    if (hyperlapseAnimRef.current) {
+      window.cancelAnimationFrame(hyperlapseAnimRef.current.rafId);
+      hyperlapseAnimRef.current = null;
+    }
+  }, []);
+
+  const applyHyperlapseProgress = useCallback(
+    (progress: number, movePlayhead = true) => {
+      const clamped = Math.max(0, Math.min(CONSTRUCTION_ENTRIES.length - 1, progress));
+      timelinePosRef.current = clamped;
+
+      if (movePlayhead && playheadRef.current && trackWidthRef.current > 0) {
+        gsap.killTweensOf(playheadRef.current);
+        gsap.set(playheadRef.current, {
+          x: trackPositionFromIndex(clamped, trackWidthRef.current),
+        });
+      }
+
+      const nearest = nearestMonthIndex(clamped);
+      if (nearest !== activeIndexRef.current) {
+        activeIndexRef.current = nearest;
+        setActiveIndex(nearest);
+      }
+
+      const isKeyframe = Math.abs(clamped - Math.round(clamped)) < 1e-4;
+      const imgEl = hyperlapseImgRef.current;
+      if (!imgEl) return;
+
+      if (isKeyframe) {
+        imgEl.style.opacity = "0";
+        latestHyperlapseSrcRef.current = "";
+        return;
+      }
+
+      const seg = Math.min(TRANSITION_SLUGS.length - 1, Math.floor(clamped));
+      preloadTransitionSegment(seg);
+      preloadTransitionSegment(seg + 1);
+      preloadTransitionSegment(seg - 1);
+
+      const nextSrc = hyperlapseFrameSrc(clamped);
+      if (nextSrc !== latestHyperlapseSrcRef.current) {
+        latestHyperlapseSrcRef.current = nextSrc;
+        const cached = decodedImageCache.get(nextSrc);
+        if (cached?.complete) {
+          imgEl.src = nextSrc;
+          imgEl.style.opacity = "1";
+        } else {
+          preloadAndDecodeImage(nextSrc).then(() => {
+            if (
+              latestHyperlapseSrcRef.current === nextSrc &&
+              hyperlapseImgRef.current
+            ) {
+              hyperlapseImgRef.current.src = nextSrc;
+              hyperlapseImgRef.current.style.opacity = "1";
+            }
+          });
+        }
+      } else {
+        imgEl.style.opacity = "1";
+      }
+    },
+    []
+  );
+
+  const snapToMonthKeyframe = useCallback(
+    (idx: number) => {
+      stopHyperlapseAnim();
+      const clamped = Math.max(0, Math.min(CONSTRUCTION_ENTRIES.length - 1, idx));
+      applyHyperlapseProgress(clamped, true);
+    },
+    [stopHyperlapseAnim, applyHyperlapseProgress]
+  );
+
+  const animateHyperlapseTo = useCallback(
+    (
+      targetIdx: number,
+      mode: "all" | "seek",
+      monthsPerSec?: number
+    ) => {
+      stopHyperlapseAnim();
+      const clampedTarget = Math.max(
+        0,
+        Math.min(CONSTRUCTION_ENTRIES.length - 1, targetIdx)
+      );
+      const startPos = timelinePosRef.current;
+      const dist = Math.abs(clampedTarget - startPos);
+
+      if (dist < 1e-4 || prefersReducedMotion) {
+        applyHyperlapseProgress(clampedTarget, true);
+        if (mode === "all") setIsPlaying(false);
+        return;
+      }
+
+      const dir = clampedTarget > startPos ? 1 : -1;
+      const startSeg = Math.max(
+        0,
+        Math.min(TRANSITION_SLUGS.length - 1, Math.floor(startPos))
+      );
+      preloadTransitionSegment(startSeg);
+      preloadTransitionSegment(startSeg + dir);
+
+      const speed =
+        monthsPerSec ??
+        (mode === "all"
+          ? PLAY_MONTHS_PER_SEC
+          : dist / Math.min(3.4, Math.max(0.75, 0.8 * Math.pow(dist, 0.55))));
+
+      let lastTime = performance.now();
+      const step = (now: number) => {
+        const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
+        lastTime = now;
+
+        const nextPos = timelinePosRef.current + dir * speed * dt;
+        const reached =
+          dir > 0 ? nextPos >= clampedTarget : nextPos <= clampedTarget;
+
+        if (reached) {
+          hyperlapseAnimRef.current = null;
+          applyHyperlapseProgress(clampedTarget, true);
+          if (mode === "all") {
+            setIsPlaying(false);
+          }
+          return;
+        }
+
+        applyHyperlapseProgress(nextPos, true);
+        hyperlapseAnimRef.current = {
+          rafId: window.requestAnimationFrame(step),
+          target: clampedTarget,
+          mode,
+        };
+      };
+
+      hyperlapseAnimRef.current = {
+        rafId: window.requestAnimationFrame(step),
+        target: clampedTarget,
+        mode,
+      };
+    },
+    [stopHyperlapseAnim, applyHyperlapseProgress, prefersReducedMotion]
+  );
+
+  useEffect(() => {
+    return () => stopHyperlapseAnim();
+  }, [stopHyperlapseAnim]);
+
   const handleEnterProgress = useCallback(() => {
     requestAppFullscreen();
     const first2025Idx = CONSTRUCTION_ENTRIES.findIndex((e) => e.year === 2025);
-    setActiveIndex(first2025Idx >= 0 ? first2025Idx : 0);
+    const startIdx = first2025Idx >= 0 ? first2025Idx : 0;
     setIsPlaying(false);
+    snapToMonthKeyframe(startIdx);
+    preloadTransitionSegment(0);
+    preloadTransitionSegment(1);
     setCurrentScreen("progress");
-  }, []);
+  }, [snapToMonthKeyframe]);
 
   // ==========================================================================
   // 7. SCREEN 2: YEAR TOGGLE PILL & DIRECT-SEEK TIMELINE SCRUBBER
@@ -526,15 +717,18 @@ export default function App() {
     });
   }, [selectedYear, currentScreen, prefersReducedMotion]);
 
-  const handleSelectYear = useCallback((year: 2025 | 2026) => {
-    setIsPlaying(false);
-    const firstMatchIdx = CONSTRUCTION_ENTRIES.findIndex(
-      (entry) => entry.year === year
-    );
-    if (firstMatchIdx >= 0) {
-      setActiveIndex(firstMatchIdx);
-    }
-  }, []);
+  const handleSelectYear = useCallback(
+    (year: 2025 | 2026) => {
+      setIsPlaying(false);
+      const firstMatchIdx = CONSTRUCTION_ENTRIES.findIndex(
+        (entry) => entry.year === year
+      );
+      if (firstMatchIdx >= 0) {
+        snapToMonthKeyframe(firstMatchIdx);
+      }
+    },
+    [snapToMonthKeyframe]
+  );
 
   // Measure scrubber track width dynamically via ResizeObserver
   useEffect(() => {
@@ -544,9 +738,10 @@ export default function App() {
 
     const updateSize = () => {
       const nextWidth = trackEl.clientWidth;
+      trackWidthRef.current = nextWidth;
       setTrackWidth(nextWidth);
       if (playheadRef.current && nextWidth > 0 && !isDraggingRef.current) {
-        const x = trackPositionFromIndex(activeIndexRef.current, nextWidth);
+        const x = trackPositionFromIndex(timelinePosRef.current, nextWidth);
         gsap.killTweensOf(playheadRef.current);
         gsap.set(playheadRef.current, { x });
       }
@@ -613,14 +808,8 @@ export default function App() {
 
       e.stopPropagation();
       trackEl.setPointerCapture(e.pointerId);
-      gsap.killTweensOf(playheadEl);
-
-      setIsPlaying(false);
-      isDraggingRef.current = true;
-      setIsDragging(true);
 
       const clampedX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-      const nearestIdx = indexFromTrackPosition(clampedX, rect.width);
 
       dragStateRef.current = {
         pointerId: e.pointerId,
@@ -630,13 +819,6 @@ export default function App() {
         trackWidth: rect.width,
         latestX: clampedX,
       };
-
-      // Move playhead directly to clicked/grabbed position without resetting to start
-      gsap.set(playheadEl, { x: clampedX });
-      if (nearestIdx !== activeIndexRef.current) {
-        activeIndexRef.current = nearestIdx;
-        setActiveIndex(nearestIdx);
-      }
     },
     []
   );
@@ -646,9 +828,18 @@ export default function App() {
       const state = dragStateRef.current;
       if (!state || e.pointerId !== state.pointerId) return;
 
-      if (!state.didDrag && Math.abs(e.clientX - state.startClientX) > 3) {
+      if (!state.didDrag && Math.abs(e.clientX - state.startClientX) > 4) {
         state.didDrag = true;
+        stopHyperlapseAnim();
+        setIsPlaying(false);
+        isDraggingRef.current = true;
+        setIsDragging(true);
+        if (playheadRef.current) {
+          gsap.killTweensOf(playheadRef.current);
+        }
       }
+
+      if (!state.didDrag) return;
 
       state.latestX = Math.max(
         0,
@@ -663,17 +854,14 @@ export default function App() {
         if (!currentState || !playheadEl) return;
 
         gsap.set(playheadEl, { x: currentState.latestX });
-        const boundedIdx = indexFromTrackPosition(
+        const progress = progressFromTrackPosition(
           currentState.latestX,
           currentState.trackWidth
         );
-        if (boundedIdx !== activeIndexRef.current) {
-          activeIndexRef.current = boundedIdx;
-          setActiveIndex(boundedIdx);
-        }
+        applyHyperlapseProgress(progress, false);
       });
     },
-    []
+    [stopHyperlapseAnim, applyHyperlapseProgress]
   );
 
   const finishTrackScrub = useCallback(
@@ -695,13 +883,22 @@ export default function App() {
         0,
         Math.min(state.trackWidth, e.clientX - state.trackLeft)
       );
-      const nearestIdx = indexFromTrackPosition(clampedX, state.trackWidth);
+      const progress = progressFromTrackPosition(clampedX, state.trackWidth);
+      const nearestIdx = nearestMonthIndex(progress);
+      const wasDrag = state.didDrag;
 
       dragStateRef.current = null;
       isDraggingRef.current = false;
       setIsDragging(false);
-      activeIndexRef.current = nearestIdx;
-      setActiveIndex(nearestIdx);
+
+      if (!wasDrag) {
+        setIsPlaying(false);
+        animateHyperlapseTo(nearestIdx, "seek");
+        return;
+      }
+
+      // Always settle cleanly on a month keyframe, never leave a transition frame paused
+      snapToMonthKeyframe(nearestIdx);
 
       const playheadEl = playheadRef.current;
       if (playheadEl) {
@@ -715,46 +912,73 @@ export default function App() {
         });
       }
     },
-    [prefersReducedMotion]
+    [prefersReducedMotion, snapToMonthKeyframe, animateHyperlapseTo]
   );
 
-  const handleTickSelect = useCallback((idx: number) => {
-    setIsPlaying(false);
-    setActiveIndex(idx);
-  }, []);
+  const handleTickSelect = useCallback(
+    (idx: number) => {
+      setIsPlaying(false);
+      animateHyperlapseTo(idx, "seek");
+    },
+    [animateHyperlapseTo]
+  );
 
   // ==========================================================================
   // 8. TIMELAPSE AUTOPLAY, VISIBILITY PAUSE & KEYBOARD / SWIPE NAVIGATION
   // ==========================================================================
 
-  useEffect(() => {
-    if (!isPlaying || currentScreen !== "progress") return;
+  const handlePlayPause = useCallback(() => {
+    if (isPlaying) {
+      setIsPlaying(false);
+      snapToMonthKeyframe(nearestMonthIndex(timelinePosRef.current));
+      return;
+    }
 
-    const timer = window.setInterval(() => {
-      setActiveIndex((prev) => (prev + 1) % CONSTRUCTION_ENTRIES.length);
-    }, PLAY_INTERVAL_MS);
-
-    return () => window.clearInterval(timer);
-  }, [isPlaying, currentScreen]);
+    const lastIdx = CONSTRUCTION_ENTRIES.length - 1;
+    if (timelinePosRef.current >= lastIdx - 1e-4) {
+      snapToMonthKeyframe(0);
+    }
+    setIsPlaying(true);
+    animateHyperlapseTo(lastIdx, "all", PLAY_MONTHS_PER_SEC);
+  }, [isPlaying, snapToMonthKeyframe, animateHyperlapseTo]);
 
   useEffect(() => {
     const onVisChange = () => {
-      if (document.hidden) {
+      if (document.hidden && isPlaying) {
         setIsPlaying(false);
+        snapToMonthKeyframe(nearestMonthIndex(timelinePosRef.current));
       }
     };
     document.addEventListener("visibilitychange", onVisChange);
     return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, []);
+  }, [isPlaying, snapToMonthKeyframe]);
 
-  const handleStepFrame = useCallback((delta: number) => {
-    setIsPlaying(false);
-    setActiveIndex(
-      (prev) =>
-        (prev + delta + CONSTRUCTION_ENTRIES.length) %
-        CONSTRUCTION_ENTRIES.length
-    );
-  }, []);
+  const handleStepFrame = useCallback(
+    (delta: number) => {
+      setIsPlaying(false);
+      const cur = timelinePosRef.current;
+      const activeAnim = hyperlapseAnimRef.current;
+      const baseMonth = activeAnim
+        ? activeAnim.target
+        : Math.abs(cur - Math.round(cur)) < 1e-4
+          ? Math.round(cur)
+          : delta > 0
+            ? Math.floor(cur)
+            : Math.ceil(cur);
+
+      const nextIdx = baseMonth + delta;
+      if (nextIdx < 0) {
+        snapToMonthKeyframe(CONSTRUCTION_ENTRIES.length - 1);
+        return;
+      }
+      if (nextIdx >= CONSTRUCTION_ENTRIES.length) {
+        snapToMonthKeyframe(0);
+        return;
+      }
+      animateHyperlapseTo(nextIdx, "seek", 1.5);
+    },
+    [animateHyperlapseTo, snapToMonthKeyframe]
+  );
 
   useEffect(() => {
     if (currentScreen !== "progress") return;
@@ -1160,6 +1384,15 @@ export default function App() {
                 />
               );
             })}
+            <img
+              ref={hyperlapseImgRef}
+              alt=""
+              aria-hidden="true"
+              decoding="sync"
+              draggable={false}
+              style={{ opacity: 0, zIndex: 999 }}
+              className="pointer-events-none absolute inset-0 w-full h-full object-cover"
+            />
           </div>
 
           {/* Bottom Scrim for Flat Playback Icons & June-to-June Ruler Legibility */}
@@ -1255,6 +1488,17 @@ export default function App() {
                   })}
                 </div>
 
+                {/* Year Start Marker Just Left of JUN 2025 */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute bottom-6 -left-5 sm:-left-6 -translate-x-1/2 flex flex-col items-center"
+                >
+                  <span className="text-[9px] font-semibold tracking-widest text-indigo-300/80 mb-0.5">
+                    2025
+                  </span>
+                  <span className="w-[1px] h-5 bg-indigo-300/45" />
+                </div>
+
                 {/* Year Transition Divider Between DEC 2025 (idx 6) and JAN 2026 (idx 7) */}
                 <div
                   aria-hidden="true"
@@ -1277,7 +1521,10 @@ export default function App() {
                     <button
                       key={entry.id}
                       type="button"
-                      onClick={() => handleTickSelect(idx)}
+                      data-month-tick="true"
+                      onClick={(e) => {
+                        if (e.detail === 0) handleTickSelect(idx);
+                      }}
                       style={{ left: `${pct}%` }}
                       aria-label={`Jump to ${entry.monthFull}`}
                       aria-current={isActive ? "true" : undefined}
@@ -1348,7 +1595,7 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => setIsPlaying((prev) => !prev)}
+                onClick={handlePlayPause}
                 aria-label={isPlaying ? "Pause timelapse" : "Play timelapse"}
                 aria-pressed={isPlaying}
                 className="inline-flex items-center justify-center w-10 h-10 bg-transparent border-0 p-0 text-white hover:scale-110 active:scale-95 transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded cursor-pointer drop-shadow-[0_2px_6px_rgba(0,0,0,0.55)]"
