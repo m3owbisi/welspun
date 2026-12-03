@@ -240,43 +240,6 @@ const BUILDING_BANDS: [string, number, number][] = [
   ["layer-roof", 215, 262],
 ];
 
-function ArchitecturalBuildingSVG({
-  svgRef,
-  className = "",
-}: {
-  svgRef?: React.RefObject<SVGSVGElement | null>;
-  className?: string;
-}) {
-  const img = (
-    <image href="/images/building.png" width="1024" height="1024" />
-  );
-  return (
-    <svg
-      ref={svgRef}
-      viewBox="0 0 1024 1024"
-      className={`select-none ${className}`}
-      role="img"
-      aria-label="Building under construction with tower crane"
-    >
-      <defs>
-        {BUILDING_BANDS.map(([id, y0, y1]) => (
-          <clipPath key={id} id={`clip-${id}`}>
-            <rect x="0" y={y0} width="1024" height={y1 - y0} />
-          </clipPath>
-        ))}
-        <clipPath id="clip-layer-crane">
-          <rect x="170" y="0" width="854" height="255" />
-          <rect x="790" y="0" width="90" height="430" />
-        </clipPath>
-      </defs>
-      {[...BUILDING_BANDS.map(([id]) => id), "layer-crane"].map((id) => (
-        <g key={id} id={id} clipPath={`url(#clip-${id})`}>
-          {img}
-        </g>
-      ))}
-    </svg>
-  );
-}
 
 // ============================================================================
 // 4. MAIN APPLICATION COMPONENT
@@ -285,6 +248,7 @@ function ArchitecturalBuildingSVG({
 export default function App() {
   const project = useProject();
   const [currentScreen, setCurrentScreen] = useState<ScreenState>("intro");
+  const [splashEnded, setSplashEnded] = useState(false);
   const [activeIndex, setActiveIndex] = useState<number>(0); // 0 = JUNE 2025
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -1139,54 +1103,36 @@ export default function App() {
           className="relative w-full h-full overflow-hidden"
           style={{ isolation: "isolate" }}
         >
-          {/* Layer 1: Official Figma grainy blue gradient texture (2264x1294 at left:0, top:0) */}
-          <img
-            src="/images/bg-texture.jpg"
-            alt=""
-            aria-hidden="true"
-            draggable={false}
-            className="pointer-events-none absolute left-0 top-0 object-cover select-none"
-            style={{
-              width: isDesktopStage
-                ? `max(100%, ${Math.round(2264 * stageScale)}px)`
-                : "118%",
-              height: isDesktopStage
-                ? `max(100%, ${Math.round(1294 * stageScale)}px)`
-                : "120%",
-            }}
-          />
-
-          {/* Layer 2: Rectangle 1 (#160A8B multiply overlay) */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 welspun-bg-multiply"
-          />
+          {/* Shared background container: WebP mounted underneath WebM video */}
+          <div className="pointer-events-none absolute inset-0 overflow-hidden">
+            <img
+              src="/last.jpg.webp"
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              className="pointer-events-none absolute inset-0 w-full h-full object-cover select-none"
+            />
+            <video
+              src="/splash.webm"
+              autoPlay
+              muted
+              playsInline
+              onEnded={() => setSplashEnded(true)}
+              onError={() => setSplashEnded(true)}
+              className={`pointer-events-none absolute inset-0 w-full h-full object-cover select-none transition-opacity duration-500 ${
+                splashEnded ? "opacity-0" : "opacity-100"
+              }`}
+            />
+          </div>
 
           {isDesktopStage ? (
             /* Exact 1920x1080 Figma composition anchored cleanly to left & right edges */
             <div className="relative z-10 w-full h-full overflow-visible">
-              {/* construction-site-architectural-drawing 1: 1528x1528 at (left:987 -> right:-595, top:-144) */}
-              <div
-                className="pointer-events-none absolute"
-                style={{
-                  width: "1528px",
-                  height: "1528px",
-                  right: `${-595 * stageScale}px`,
-                  top: `${stageTopOffset - 144 * stageScale}px`,
-                  transform: `scale(${stageScale})`,
-                  transformOrigin: "top right",
-                  mixBlendMode: "normal",
-                }}
-              >
-                <ArchitecturalBuildingSVG
-                  svgRef={buildingSvgRef}
-                  className="w-full h-full"
-                />
-              </div>
-
               {/* Frame 4: 676x256 at (86, 511) */}
               <div
-                className="absolute flex flex-col items-start gap-[34px]"
+                className={`absolute flex flex-col items-start gap-[34px] transition-opacity duration-500 ${
+                  splashEnded ? "opacity-100" : "opacity-0 pointer-events-none"
+                }`}
                 style={{
                   width: "676px",
                   left: `${86 * stageScale}px`,
@@ -1260,20 +1206,6 @@ export default function App() {
           ) : (
             /* Responsive Mobile Portrait / Compact Landscape Layout */
             <div className="relative z-10 flex flex-col justify-between w-full h-full px-6 py-4 sm:px-10 sm:py-6">
-              {/* Architectural drawing backdrop positioned on the right/bottom */}
-              <div
-                className={`pointer-events-none absolute right-[-12%] bottom-[-8%] ${
-                  viewport.w > viewport.h
-                    ? "w-[62%] max-w-[440px] opacity-85"
-                    : "w-[110%] max-w-[520px] opacity-35"
-                }`}
-              >
-                <ArchitecturalBuildingSVG
-                  svgRef={buildingSvgRef}
-                  className="w-full h-auto aspect-square"
-                />
-              </div>
-
               {/* Spacer reserving the fixed logo's slot */}
               <header
                 aria-hidden="true"
@@ -1284,7 +1216,9 @@ export default function App() {
 
               {/* Main Content */}
               <div
-                className={`relative z-10 flex flex-col items-start max-w-[560px] ${
+                className={`relative z-10 flex flex-col items-start max-w-[560px] transition-opacity duration-500 ${
+                  splashEnded ? "opacity-100" : "opacity-0 pointer-events-none"
+                } ${
                   viewport.w > viewport.h
                     ? "gap-4 my-auto max-w-[56%]"
                     : "gap-6 mb-10 mt-auto"
